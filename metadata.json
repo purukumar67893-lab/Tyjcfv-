@@ -1,0 +1,6 @@
+{
+  "name": "Boflix — Webseries & Movies",
+  "description": "Boflix — Watch and discover curated movies, regional cinema, and prestige web series.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
