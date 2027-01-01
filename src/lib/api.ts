@@ -207,7 +207,7 @@ export function fetchStreamServers(params: {
     se: String(se),
     ep: String(ep),
     lang,
-    v: '4',
+    v: '7',
   });
   if (params.tmdbId) qs.set('tmdbId', params.tmdbId);
   if (params.subjectId) qs.set('subjectId', params.subjectId);

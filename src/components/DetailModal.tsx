@@ -2,7 +2,6 @@ import {
   Bookmark,
   Check,
   ChevronRight,
-  ExternalLink,
   Film,
   Loader2,
   Play,
@@ -62,7 +61,7 @@ function getEpisodesForSeason(seasonObj?: SeasonInfo): number[] {
 }
 
 const LANGUAGE_STORAGE_KEY = 'boflix_preferred_lang_v1';
-const SERVER_STORAGE_KEY = 'boflix_preferred_server_v4';
+const SERVER_STORAGE_KEY = 'boflix_preferred_server_v5';
 
 function getInitialLanguage(): StreamLanguage {
   try {
@@ -79,7 +78,7 @@ function getInitialLanguage(): StreamLanguage {
 function getInitialServerId(): string {
   try {
     const saved = localStorage.getItem(SERVER_STORAGE_KEY);
-    if (saved === 'videasy' || saved === 'vidsrcwork' || saved === 'original') {
+    if (saved === 'videasy' || saved === 'vidsrcwork') {
       return saved;
     }
     return 'vidsrcwork';
@@ -345,8 +344,7 @@ export function DetailModal({
 
     const applyStreamResponse = (res: Awaited<ReturnType<typeof fetchStreamServers>>) => {
       const nextServers = (res.servers || []).slice(0, 4);
-      const nextDirect = res.directStreams || [];
-      setDirectStreams(nextDirect);
+      setDirectStreams([]);
       setSubtitles(res.subtitles || []);
       setServers(nextServers);
       if (Array.isArray(res.availableLanguages) && res.availableLanguages.length > 0) {
@@ -359,19 +357,13 @@ export function DetailModal({
       const visibleEmbeds = nextServers;
       const savedServer = getInitialServerId();
       const healthyRecommended = visibleEmbeds.find((s) => s.recommended)?.id;
-      const preferredDefault =
-        nextDirect.length > 0 && savedServer === 'original'
-          ? 'original'
-          : visibleEmbeds.some((s) => s.id === savedServer)
-            ? savedServer
-            : nextDirect.length > 0
-              ? 'original'
-              : healthyRecommended || visibleEmbeds[0]?.id || '';
+      const preferredDefault = visibleEmbeds.some((s) => s.id === savedServer)
+        ? savedServer
+        : healthyRecommended || visibleEmbeds[0]?.id || '';
 
       setActiveServerId((prev) => {
-        if (userPickedServerRef.current) {
-          if (prev === 'original' && nextDirect.length > 0) return prev;
-          if (visibleEmbeds.some((s) => s.id === prev)) return prev;
+        if (userPickedServerRef.current && visibleEmbeds.some((s) => s.id === prev)) {
+          return prev;
         }
         return preferredDefault;
       });
@@ -465,9 +457,9 @@ export function DetailModal({
     setIframeSlow(false);
     const timer = window.setTimeout(() => {
       setIframeSlow(true);
-    }, 4500);
+    }, 2500);
     return () => window.clearTimeout(timer);
-  }, [activeEmbedUrlForTimer, selectedSeason, selectedEpisode, selectedLang, iframeReloadKey]);
+  }, [activeEmbedUrlForTimer, selectedSeason, selectedEpisode, iframeReloadKey]);
 
   if (!item) return null;
 
@@ -477,11 +469,10 @@ export function DetailModal({
     detail?.seasons.find((s) => s.se === selectedSeason) || detail?.seasons[0];
   const episodeNumbers = getEpisodesForSeason(activeSeasonObj);
 
-  const hasOriginalDirect = directStreams.length > 0;
-  const activeDirectStream = directStreams[activeDirectIdx] || directStreams[0] || null;
-  // Show all 4 independent embed servers (plus Direct HD when available)
+  const hasOriginalDirect = false;
+  const activeDirectStream = null;
   const visibleEmbedServers = servers.slice(0, 4);
-  const isUsingOriginal = activeServerId === 'original' && hasOriginalDirect;
+  const isUsingOriginal = false;
   const activeEmbedServer =
     visibleEmbedServers.find((s) => s.id === activeServerId) || visibleEmbedServers[0] || null;
 
@@ -491,16 +482,6 @@ export function DetailModal({
     shortName: string;
     isDirect: boolean;
   }> = [
-    ...(hasOriginalDirect
-      ? [
-          {
-            key: 'original',
-            label: 'Direct HD',
-            shortName: 'Direct HD',
-            isDirect: true,
-          },
-        ]
-      : []),
     ...visibleEmbedServers.map((srv, idx) => {
       const compactName = srv.shortName.replace(/\s+HD$/i, '');
       return {
@@ -744,7 +725,7 @@ export function DetailModal({
                     /* Sandbox disabled for full unrestricted server compatibility. Backdrop loader prevents black screen while iframe initializes. */
                     <div className="relative h-full w-full bg-[#050b14]">
                       <iframe
-                        key={`${activeEmbedServer.id}-${active.id}-${selectedSeason}-${selectedEpisode}-${selectedLang}-${iframeReloadKey}`}
+                        key={`${activeEmbedServer.id}-${active.id}-${selectedSeason}-${selectedEpisode}-${iframeReloadKey}`}
                         src={activeEmbedServer.embedUrl}
                         title={`${active.title} — ${activeEmbedServer.name}`}
                         allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen; screen-wake-lock"
@@ -806,15 +787,6 @@ export function DetailModal({
                               <span>Try {alternateServer.shortName}</span>
                             </button>
                           )}
-                          <a
-                            href={activeEmbedServer.embedUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-white/15 bg-[#0b1729] px-2.5 font-medium text-white hover:border-[#0ea5e9]/60 whitespace-nowrap"
-                          >
-                            <ExternalLink className="h-3 w-3" />
-                            <span>Open</span>
-                          </a>
                         </div>
                       )}
                     </div>
@@ -934,19 +906,6 @@ export function DetailModal({
                   <span>{isCssRotated || isNativeLandscapeLocked ? 'Portrait' : 'Rotate'}</span>
                 </button>
 
-                {activeEmbedServer?.embedUrl && !isUsingOriginal && (
-                  <a
-                    href={activeEmbedServer.embedUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    title="Open player directly outside preview sandbox"
-                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-white/10 bg-[#050b14] px-2.5 text-xs font-medium text-slate-200 whitespace-nowrap transition-colors hover:border-[#0ea5e9]/60 hover:text-white"
-                  >
-                    <ExternalLink className="h-3.5 w-3.5" />
-                    <span>Open</span>
-                  </a>
-                )}
-
                 {active.mediaType === 'tv' && nextEpisode !== null && (
                   <button
                     type="button"
@@ -964,7 +923,7 @@ export function DetailModal({
             </div>
 
             {/* Fast Ad-Free Server Cards — Full readable names + Multi-Language selector INSIDE each server */}
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+            <div className="grid grid-cols-2 gap-2.5">
               {serverChoices.map((choice, idx) => {
                 const isActive = theaterMode === 'stream' && activeChoiceKey === choice.key;
                 const spanLastOdd =
@@ -1076,18 +1035,20 @@ export function DetailModal({
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={startStreaming}
-                  className="inline-flex min-h-[44px] flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl bg-[#0ea5e9] px-5 text-sm font-semibold text-[#04101d] transition-colors hover:bg-[#38bdf8] whitespace-nowrap"
-                >
-                  <Play className="h-4 w-4 fill-current" />
-                  <span>
-                    {active.mediaType === 'tv'
-                      ? `Watch S${selectedSeason} E${selectedEpisode}`
-                      : 'Play Now'}
-                  </span>
-                </button>
+                {theaterMode !== 'stream' && (
+                  <button
+                    type="button"
+                    onClick={startStreaming}
+                    className="inline-flex min-h-[44px] flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl bg-[#0ea5e9] px-5 text-sm font-semibold text-[#04101d] transition-colors hover:bg-[#38bdf8] whitespace-nowrap"
+                  >
+                    <Play className="h-4 w-4 fill-current" />
+                    <span>
+                      {active.mediaType === 'tv'
+                        ? `Watch S${selectedSeason} E${selectedEpisode}`
+                        : 'Play Now'}
+                    </span>
+                  </button>
+                )}
 
                 {detail?.trailerUrl && (
                   <button

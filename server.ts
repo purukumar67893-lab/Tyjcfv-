@@ -598,6 +598,7 @@ app.get('/api/health', (_req, res) => {
     memoryMB: rssMB,
     cacheEntries: cache.size,
     servers: ['vidsrcwork', 'videasy'],
+    health: serverHealthMap,
   });
 });
 
@@ -690,8 +691,6 @@ async function probeHost(id: ServerId, url: string): Promise<HostHealth> {
 }
 
 function getFastestHealthyServerId(): ServerId {
-  // Prefer VidSrc HD as Server 1 because Videasy runs a heavy client-side WASM PoW challenge.
-  if (serverHealthMap.vidsrcwork.ok) return 'vidsrcwork';
   const healthy = SERVER_ORDER.filter((id) => serverHealthMap[id].ok);
   if (healthy.length === 0) return 'vidsrcwork';
   const probed = healthy.filter((id) => serverHealthMap[id].checkedAt > 0);
@@ -1252,166 +1251,6 @@ async function resolveAoneroomStreams(
   }
 }
 
-async function resolveVidsrcDirectStreams(
-  tmdbId: string,
-  mediaType: 'movie' | 'tv',
-  season: number,
-  episode: number
-): Promise<{
-  directStreams: Array<{ resolution: string; url: string; format: string; size?: string }>;
-  subtitles: Array<{ lan: string; lanName: string; url: string }>;
-}> {
-  if (!tmdbId || !/^\d+$/.test(tmdbId)) {
-    return { directStreams: [], subtitles: [] };
-  }
-  const cacheKey = `vidsrc-direct:${mediaType}:${tmdbId}:${season}:${episode}`;
-  const cached = getCached<{
-    directStreams: Array<{ resolution: string; url: string; format: string; size?: string }>;
-    subtitles: Array<{ lan: string; lanName: string; url: string }>;
-  }>(cacheKey);
-  if (cached) return cached;
-
-  try {
-    const qs =
-      mediaType === 'tv'
-        ? `id=${encodeURIComponent(tmdbId)}&type=tv&season=${season}&episode=${episode}`
-        : `id=${encodeURIComponent(tmdbId)}&type=movie`;
-    const referer =
-      mediaType === 'tv'
-        ? `https://vidsrc.work/embed/tv/${encodeURIComponent(tmdbId)}/${season}/${episode}`
-        : `https://vidsrc.work/embed/movie/${encodeURIComponent(tmdbId)}`;
-    const r = await fetch(`https://vidsrc.work/api/scrape?${qs}`, {
-      method: 'GET',
-      headers: {
-        'User-Agent': REQUEST_HEADERS['User-Agent'],
-        Referer: referer,
-      },
-      signal: AbortSignal.timeout(3000),
-    });
-    if (!r.ok) {
-      return { directStreams: [], subtitles: [] };
-    }
-    const data = (await r.json().catch(() => null)) as {
-      success?: boolean;
-      sources?: Array<{
-        url?: string;
-        rawUrl?: string;
-        quality?: string;
-        qualityKey?: string;
-        type?: string;
-        name?: string;
-      }>;
-      subtitles?: Array<{ url?: string; language?: string; lang?: string; label?: string }>;
-    } | null;
-
-    if (!data?.success || !Array.isArray(data.sources) || data.sources.length === 0) {
-      const empty = { directStreams: [], subtitles: [] };
-      setCached(cacheKey, empty, 2 * 60 * 1000);
-      return empty;
-    }
-
-    const directStreams = data.sources
-      .map((s) => {
-        // Prefer rawUrl (direct CDN with ACAO: * and 206 support) because api.youplex.site/proxy returns 403 for non-youplex origins.
-        const raw = typeof s?.rawUrl === 'string' && /^https:\/\//i.test(s.rawUrl) ? s.rawUrl : '';
-        const fallback = typeof s?.url === 'string' && /^https:\/\//i.test(s.url) ? s.url : '';
-        const chosenUrl = raw || fallback;
-        if (!chosenUrl) return null;
-        const qNum = String(s.qualityKey || s.quality || '').replace(/[^\d]/g, '');
-        const resolution = qNum ? `${qNum}p` : String(s.quality || '1080p');
-        const fmt = String(s.type || '').toLowerCase() === 'hls' ? 'hls' : 'mp4';
-        return {
-          resolution,
-          url: chosenUrl,
-          format: fmt,
-        };
-      })
-      .filter((item): item is { resolution: string; url: string; format: string } => Boolean(item));
-
-    const seenSub = new Set<string>();
-    const subtitles = (Array.isArray(data.subtitles) ? data.subtitles : [])
-      .filter((c) => typeof c?.url === 'string' && /^https:\/\//i.test(c.url))
-      .slice(0, 12)
-      .reduce<Array<{ lan: string; lanName: string; url: string }>>((acc, c) => {
-        const lan = String(c.language || 'en').slice(0, 8);
-        const lanName = String(c.label || c.lang || lan);
-        if (seenSub.has(lanName)) return acc;
-        seenSub.add(lanName);
-        acc.push({
-          lan,
-          lanName,
-          url: `/api/netmirror/subtitle?url=${encodeURIComponent(String(c.url))}`,
-        });
-        return acc;
-      }, []);
-
-    const result = { directStreams, subtitles };
-    setCached(cacheKey, result, directStreams.length > 0 ? 15 * 60 * 1000 : 2 * 60 * 1000);
-    return result;
-  } catch {
-    return { directStreams: [], subtitles: [] };
-  }
-}
-
-// Same-origin Range streaming proxy for Direct HD MP4 streams.
-// Strips Referer/Origin headers (CDNs like hakunaymatata return 429 when Referer is sent).
-app.get('/api/netmirror/direct-stream', async (req, res) => {
-  const controller = new AbortController();
-  const onClose = () => controller.abort();
-  res.on('close', onClose);
-  try {
-    const rawUrl = String(req.query.url || '').trim();
-    if (!isSafePublicHttpsUrl(rawUrl)) {
-      res.status(400).send('Invalid stream URL');
-      return;
-    }
-    const headers: Record<string, string> = {
-      'User-Agent': REQUEST_HEADERS['User-Agent'],
-    };
-    if (req.headers.range) {
-      headers.Range = String(req.headers.range);
-    }
-    const upstream = await fetch(rawUrl, {
-      method: 'GET',
-      headers,
-      signal: controller.signal,
-    });
-    if (!upstream.ok && upstream.status !== 206) {
-      res.status(upstream.status).send('Direct stream unavailable');
-      return;
-    }
-    const ct = upstream.headers.get('content-type') || 'video/mp4';
-    res.setHeader('Content-Type', ct);
-    const cl = upstream.headers.get('content-length');
-    if (cl) res.setHeader('Content-Length', cl);
-    const cr = upstream.headers.get('content-range');
-    if (cr) res.setHeader('Content-Range', cr);
-    res.setHeader('Accept-Ranges', upstream.headers.get('accept-ranges') || 'bytes');
-    res.setHeader('Cache-Control', 'private, max-age=300');
-    res.status(upstream.status);
-    if (upstream.body) {
-      const nodeStream = Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]);
-      res.on('close', () => {
-        if (!nodeStream.destroyed) nodeStream.destroy();
-      });
-      nodeStream.on('error', () => {
-        if (!res.headersSent) res.status(502).end();
-        else res.end();
-      });
-      nodeStream.pipe(res);
-      return;
-    }
-    res.end();
-  } catch (err) {
-    if ((err as { name?: string })?.name === 'AbortError') return;
-    if (!res.headersSent) {
-      res.status(502).send('Direct stream proxy error');
-    }
-  } finally {
-    res.off('close', onClose);
-  }
-});
-
 app.get('/api/netmirror/subtitle', async (req, res) => {
   try {
     const rawUrl = String(req.query.url || '').trim();
@@ -1620,7 +1459,7 @@ app.get('/api/netmirror/stream', async (req, res) => {
     let countryQuery = '';
 
     refreshEmbedHealthInBackground();
-    const streamCacheKey = `stream-resp-v13:${mediaType}:${id}:${tmdbId}:${se}:${ep}:${lang}`;
+    const streamCacheKey = `stream-resp-v15:${mediaType}:${id}:${tmdbId}:${se}:${ep}:${lang}`;
     const cachedResp = getCached<Record<string, unknown>>(streamCacheKey);
     if (cachedResp) {
       res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=600');
@@ -1642,24 +1481,27 @@ app.get('/api/netmirror/stream', async (req, res) => {
       ? getCached<{ results?: Array<{ id?: string | number; title?: string; media_type?: string; country?: string }> }>(preSibKey)
       : null;
 
-    // Fetch detail immediately (11-65ms); run cached/tight-timeout sibling lookup in parallel only when needed
+    // Fetch detail immediately (11-65ms); only await sibling search if tmdbId is not yet known
+    // or cached in memory so opening titles is NEVER delayed by extra search roundtrips.
+    const sibPromise = cachedPreSibs
+      ? Promise.resolve(cachedPreSibs)
+      : !tmdbId && preCleanBase
+        ? fetchJson<{
+            results?: Array<{ id?: string | number; title?: string; media_type?: string; country?: string }>;
+          }>(
+            `${API_BASE_V4}/api/search2/${encodeURIComponent(preCleanBase.replace(/\//g, '--slash--'))}?page=0&p=12`,
+            550
+          )
+            .then((r) => {
+              setCached(preSibKey, r, 30 * 60 * 1000);
+              return r;
+            })
+            .catch(() => ({ results: [] }))
+        : Promise.resolve(null);
+
     const [detail, preSibSearch] = await Promise.all([
       id ? fetchDetail(mediaType, id).catch(() => null) : Promise.resolve(null),
-      cachedPreSibs
-        ? Promise.resolve(cachedPreSibs)
-        : preCleanBase
-          ? fetchJson<{
-              results?: Array<{ id?: string | number; title?: string; media_type?: string; country?: string }>;
-            }>(
-              `${API_BASE_V4}/api/search2/${encodeURIComponent(preCleanBase.replace(/\//g, '--slash--'))}?page=0&p=12`,
-              650
-            )
-              .then((r) => {
-                setCached(preSibKey, r, 30 * 60 * 1000);
-                return r;
-              })
-              .catch(() => ({ results: [] }))
-          : Promise.resolve(null),
+      sibPromise,
     ]);
 
     if (detail) {
@@ -1712,17 +1554,19 @@ app.get('/api/netmirror/stream', async (req, res) => {
           ? preSibSearch
           : cachedSibs
             ? cachedSibs
-            : await fetchJson<{
-                results?: Array<{ id?: string | number; title?: string; media_type?: string; country?: string }>;
-              }>(
-                `${API_BASE_V4}/api/search2/${encodeURIComponent(cleanBaseTitle.replace(/\//g, '--slash--'))}?page=0&p=12`,
-                650
-              )
-                .then((r) => {
-                  setCached(sibKey, r, 30 * 60 * 1000);
-                  return r;
-                })
-                .catch(() => ({ results: [] }));
+            : tmdbId
+              ? { results: [] }
+              : await fetchJson<{
+                  results?: Array<{ id?: string | number; title?: string; media_type?: string; country?: string }>;
+                }>(
+                  `${API_BASE_V4}/api/search2/${encodeURIComponent(cleanBaseTitle.replace(/\//g, '--slash--'))}?page=0&p=12`,
+                  550
+                )
+                  .then((r) => {
+                    setCached(sibKey, r, 30 * 60 * 1000);
+                    return r;
+                  })
+                  .catch(() => ({ results: [] }));
 
       const baseKey = cleanBaseTitle.toLowerCase().slice(0, Math.min(12, cleanBaseTitle.length));
       const siblings = (sibSearch.results || []).filter((r) => {
@@ -1831,36 +1675,11 @@ app.get('/api/netmirror/stream', async (req, res) => {
       }
     }
 
-    // Non-blocking Direct HD / subtitle lookup: return cached value at 0ms and warm in background
-    // so video opening is NEVER delayed by dead/rate-limited CDN probes.
-    const emptyDirect = {
+    // Direct HD server removed — serve embed servers immediately with zero CDN probe delay.
+    const aoneroomResult = {
       directStreams: [] as Array<{ resolution: string; url: string; format: string; size?: string }>,
       subtitles: [] as Array<{ lan: string; lanName: string; url: string }>,
     };
-    const primarySid = dubbedSubjectId || subjectId;
-    const cachedAoneroom = primarySid
-      ? getCached<typeof emptyDirect>(`aoneroom:${primarySid}:${mediaType}:${se}:${ep}`)
-      : null;
-
-    if (!cachedAoneroom && primarySid && Date.now() >= directCdnCooldownUntil) {
-      void resolveAoneroomStreams(primarySid, mediaType, se, ep).catch(() => {});
-    }
-
-    let aoneroomResult = cachedAoneroom || emptyDirect;
-
-    // Fast direct 1080p MP4 stream from VidSrc Echo API when cached Aoneroom streams are empty.
-    if (aoneroomResult.directStreams.length === 0 && tmdbId) {
-      const vidsrcDirect = await resolveVidsrcDirectStreams(tmdbId, mediaType, se, ep);
-      if (vidsrcDirect.directStreams.length > 0) {
-        aoneroomResult = {
-          directStreams: vidsrcDirect.directStreams,
-          subtitles:
-            aoneroomResult.subtitles.length > 0
-              ? aoneroomResult.subtitles
-              : vidsrcDirect.subtitles,
-        };
-      }
-    }
 
     const desiredTermsForSubs = LANG_MATCH_TERMS[resolvedLanguage];
     const sortedSubtitles = [...aoneroomResult.subtitles].sort((a, b) => {
@@ -1906,7 +1725,7 @@ app.get('/api/netmirror/stream', async (req, res) => {
             id: 'videasy',
             name: 'Videasy HD',
             shortName: 'Videasy HD',
-            quality: 'Backup Clean HD',
+            quality: 'Fast Clean HD',
             languages: displayLanguages,
             recommended: recommendedServerId === 'videasy',
             embedUrl:
@@ -2007,6 +1826,7 @@ async function startServer() {
 
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`NetMirror catalog server running on http://0.0.0.0:${PORT}`);
+    refreshEmbedHealthInBackground();
   });
 
   const shutdown = (signal: string) => {
